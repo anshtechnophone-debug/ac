@@ -1,0 +1,3 @@
+# Add one Telegram username per line. @ is optional.
+# Example:
+# example_username
