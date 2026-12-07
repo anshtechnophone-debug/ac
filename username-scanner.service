@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram Username Availability Scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ac
+EnvironmentFile=/opt/ac/.env
+ExecStart=/opt/ac/.venv/bin/python /opt/ac/username_scanner.py
+Restart=always
+RestartSec=5
+User=root
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
