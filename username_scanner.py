@@ -35,13 +35,17 @@ def load_usernames() -> list[str]:
     names: list[str] = []
     seen: set[str] = set()
     for raw in INPUT_FILE.read_text(encoding="utf-8").splitlines():
-        value = raw.strip().lstrip("@")
-        if not value or value.startswith("#"):
-            continue
-        key = value.lower()
-        if key not in seen:
-            seen.add(key)
-            names.append(value)
+        # Allow one username per line OR multiple usernames separated by
+        # spaces, tabs, or commas. A # starts a comment for the rest of a line.
+        line = raw.split("#", 1)[0]
+        for token in re.split(r"[\\s,]+", line.strip()):
+            value = token.strip().lstrip("@")
+            if not value:
+                continue
+            key = value.casefold()
+            if key not in seen:
+                seen.add(key)
+                names.append(value)
     return names
 
 
