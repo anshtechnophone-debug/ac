@@ -14,7 +14,10 @@ import time
 from pathlib import Path
 
 from telethon import TelegramClient, functions, types
-from telethon.errors import FloodWaitError, RPCError, UsernameInvalidError, UsernameOccupiedError
+from telethon.errors import (
+    FloodWaitError, RPCError, UsernameInvalidError, UsernameOccupiedError,
+    UsernamePurchaseAvailableError,
+)
 
 BASE = Path(__file__).resolve().parent
 INPUT_FILE = BASE / "usernames.txt"
@@ -150,6 +153,7 @@ async def main() -> None:
         occupied = 0
         invalid = 0
         unknown = 0
+        collectible = 0
         next_mark_index = 0
         next_mark = PROGRESS_MARKS[next_mark_index] if next_mark_index < len(PROGRESS_MARKS) else 10_000
         last_request_start = 0.0
@@ -203,16 +207,20 @@ async def main() -> None:
                             "Scanner paused and will resume after Telegram's wait period."
                         )
                         print(notice)
-                        await send_saved(client, notice)
                         await asyncio.sleep(wait_seconds + 1)
                         # Retry this same username after the server-mandated pause.
+                    except UsernamePurchaseAvailableError:
+                        collectible += 1
+                        append_result(username, "collectible")
+                        checked += 1
+                        print(f"[COLLECTIBLE] @{username} (not available for ordinary assignment)")
+                        break
                     except RPCError as exc:
                         unknown += 1
                         append_result(username, "unknown")
                         checked += 1
                         error_text = f"⚠️ Telegram API error for @{username}: {type(exc).__name__}: {exc}"
                         print(error_text)
-                        await send_saved(client, error_text)
                         break
 
             while checked >= next_mark:
@@ -222,9 +230,9 @@ async def main() -> None:
                     f"Available: {available:,}\n"
                     f"Occupied: {occupied:,}\n"
                     f"Invalid: {invalid:,}\n"
+                    f"Collectible: {collectible:,}\n"
                     f"Unknown/errors: {unknown:,}"
                 )
-                await send_saved(client, report)
                 print(f"[PROGRESS] {checked:,} checked")
                 next_mark_index += 1
                 next_mark = (
@@ -239,10 +247,10 @@ async def main() -> None:
             f"Available: {available:,}\n"
             f"Occupied: {occupied:,}\n"
             f"Invalid: {invalid:,}\n"
+            f"Collectible: {collectible:,}\n"
             f"Unknown/errors: {unknown:,}\n"
             "Available usernames are saved in available.txt."
         )
-        await send_saved(client, final)
         print(final)
     finally:
         await client.disconnect()
