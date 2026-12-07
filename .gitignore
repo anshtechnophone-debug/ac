@@ -5,3 +5,4 @@ __pycache__/
 .env
 available.txt
 results.csv
+private_channel_id.txt
