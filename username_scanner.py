@@ -10,7 +10,6 @@ import asyncio
 import csv
 import os
 import re
-import sys
 import time
 from pathlib import Path
 
@@ -22,6 +21,7 @@ INPUT_FILE = BASE / "usernames.txt"
 AVAILABLE_FILE = BASE / "available.txt"
 RESULTS_FILE = BASE / "results.csv"
 SESSION_FILE = BASE / "scanner_session"
+CHANNEL_ID_FILE = BASE / "private_channel_id.txt"
 PROGRESS_MARKS = (100, 500, 1_000, 2_000, 3_000, 5_000)
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
 
@@ -116,24 +116,37 @@ async def main() -> None:
         me = await client.get_me()
         print(f"Logged in as {getattr(me, 'username', None) or me.id}")
 
-        # A private broadcast channel is used only as the target for the check API.
-        created = await client(functions.channels.CreateChannelRequest(
-            title="Username Availability Check (Private)",
-            about="Private channel used only for username availability checks.",
-            broadcast=True,
-            megagroup=False,
-        ))
-        channel = next((chat for chat in created.chats if isinstance(chat, types.Channel)), None)
-        if channel is None:
-            raise RuntimeError("Telegram did not return the newly created channel.")
-        print("Created a private channel. No username will be assigned to it.")
+        # Reuse the same private broadcast channel after restarts when possible.
+        channel = None
+        if CHANNEL_ID_FILE.exists():
+            try:
+                channel_id = int(CHANNEL_ID_FILE.read_text(encoding="utf-8").strip())
+                candidate = await client.get_entity(types.PeerChannel(channel_id))
+                if isinstance(candidate, types.Channel):
+                    channel = candidate
+                    print(f"Reusing private check channel (ID {channel.id}).")
+            except Exception as exc:
+                print(f"[WARN] Could not reuse saved private channel: {exc}")
 
-        checked = len(completed)
+        if channel is None:
+            created = await client(functions.channels.CreateChannelRequest(
+                title="Username Availability Check (Private)",
+                about="Private channel used only for username availability checks.",
+                broadcast=True,
+                megagroup=False,
+            ))
+            channel = next((chat for chat in created.chats if isinstance(chat, types.Channel)), None)
+            if channel is None:
+                raise RuntimeError("Telegram did not return the newly created channel.")
+            CHANNEL_ID_FILE.write_text(str(channel.id), encoding="utf-8")
+            print("Created and saved a private channel. No username will be assigned to it.")
+
+        checked = 0
         available = 0
         occupied = 0
         invalid = 0
         unknown = 0
-        next_mark_index = next((i for i, mark in enumerate(PROGRESS_MARKS) if mark > checked), len(PROGRESS_MARKS))
+        next_mark_index = 0
         next_mark = PROGRESS_MARKS[next_mark_index] if next_mark_index < len(PROGRESS_MARKS) else 10_000
         last_request_start = 0.0
 
@@ -201,7 +214,7 @@ async def main() -> None:
             while checked >= next_mark:
                 report = (
                     f"📊 Username scan progress\n"
-                    f"Checked: {checked:,}\n"
+                    f"Checked this run: {checked:,}\n"
                     f"Available: {available:,}\n"
                     f"Occupied: {occupied:,}\n"
                     f"Invalid: {invalid:,}\n"
@@ -218,7 +231,7 @@ async def main() -> None:
 
         final = (
             "🏁 Username scan finished\n"
-            f"Checked this run: {len(queue):,}\n"
+            f"Checked this run: {checked:,}\n"
             f"Available: {available:,}\n"
             f"Occupied: {occupied:,}\n"
             f"Invalid: {invalid:,}\n"
