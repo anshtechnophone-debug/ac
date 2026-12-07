@@ -38,7 +38,7 @@ def load_usernames() -> list[str]:
         # Allow one username per line OR multiple usernames separated by
         # spaces, tabs, or commas. A # starts a comment for the rest of a line.
         line = raw.split("#", 1)[0]
-        for token in re.split(r"[\\s,]+", line.strip()):
+        for token in re.split(r"[\s,]+", line.strip()):
             value = token.strip().lstrip("@")
             if not value:
                 continue
