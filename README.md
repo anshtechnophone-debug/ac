@@ -37,13 +37,24 @@ On first run, Telethon asks for your phone number, login code, and (if enabled) 
 
 ## Rate and FloodWait behavior
 
-The default target is 10 checks per second, configurable with `CHECKS_PER_SECOND` (accepted range: 0.1–10). This is only a requested pacing target, **not a guaranteed Telegram quota**. Telegram may impose stricter limits at any time. When Telegram returns `FloodWaitError`, the scanner reports the required wait in Saved Messages, waits for the server-specified period, and retries the same username. It does not attempt to bypass Telegram limits. If Telegram rate-limits the account, actual throughput will be lower.
+The default target is 1 check per second, configurable with `CHECKS_PER_SECOND` (accepted range: 0.1–2). This is only a pacing target, **not a guaranteed Telegram quota**. Telegram may impose stricter limits at any time. The scanner does not attempt to bypass Telegram limits.
 
-For a slower run:
+When Telegram returns `FloodWaitError`, the scanner:
+- Saves the absolute cooldown deadline in `scanner_state.json` before waiting.
+- Waits until Telegram's requested cooldown has expired, including after a process or VPS restart.
+- Keeps the current username pending and retries it only after the cooldown.
+- Doubles the interval between checks after a flood-wait, up to one check every 10 seconds.
+- Honors `.stop` during a cooldown without deleting the saved deadline.
+
+The state file is local runtime data and must not be committed. If it becomes unreadable, the scanner fails closed rather than issuing another username check.
+
+A slower starting pace can be configured with:
 
 ```bash
-CHECKS_PER_SECOND=1 python username_scanner.py
+CHECKS_PER_SECOND=0.2
 ```
+
+Lower pacing may reduce the likelihood of rate limits, but it cannot guarantee that Telegram will not impose one.
 
 ## Results and progress
 
