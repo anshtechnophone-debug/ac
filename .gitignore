@@ -6,3 +6,5 @@ __pycache__/
 available.txt
 results.csv
 private_channel_id.txt
+scanner_state.json
+scanner_state.json.tmp
