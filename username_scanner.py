@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 import os
 import re
 import time
@@ -23,11 +24,13 @@ BASE = Path(__file__).resolve().parent
 INPUT_FILE = BASE / "usernames.txt"
 AVAILABLE_FILE = BASE / "available.txt"
 RESULTS_FILE = BASE / "results.csv"
+STATE_FILE = BASE / "scanner_state.json"
 SESSION_FILE = BASE / "scanner_session"
 CHANNEL_ID_FILE = BASE / "private_channel_id.txt"
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "s1dh7").strip().lstrip("@").casefold()
 PROGRESS_EVERY = 300
+MAX_ADAPTIVE_INTERVAL = 10.0  # Never exceed one check every 10 seconds after rate limits.
 
 
 def load_usernames() -> list[str]:
@@ -63,12 +66,78 @@ def append_result(username: str, status: str) -> None:
             writer.writerow(["username", "status", "checked_at_utc"])
         writer.writerow([username, status, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
         f.flush()
+        os.fsync(f.fileno())
 
 
 def append_available(username: str) -> None:
     with AVAILABLE_FILE.open("a", encoding="utf-8") as f:
         f.write(username + "\n")
         f.flush()
+        os.fsync(f.fileno())
+
+
+def load_runtime_state() -> dict:
+    if not STATE_FILE.exists():
+        return {"cooldown_until": 0.0, "interval": 0.0}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return {
+            "cooldown_until": max(0.0, float(data.get("cooldown_until", 0.0))),
+            "interval": max(0.0, float(data.get("interval", 0.0))),
+        }
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        # Fail closed: do not issue another check if persisted cooldown state is unreadable.
+        raise RuntimeError(
+            f"Cannot safely read {STATE_FILE.name}; inspect or repair it before scanning: {exc}"
+        ) from exc
+
+
+def save_runtime_state(cooldown_until: float, interval: float) -> None:
+    payload = {
+        "cooldown_until": max(0.0, float(cooldown_until)),
+        "interval": max(0.0, float(interval)),
+        "updated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    temporary = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"))
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, STATE_FILE)
+
+
+async def wait_for_saved_cooldown(client, owner, stop_event, interval: float) -> bool:
+    """Wait out a persisted Telegram cooldown; return False if the owner pauses scanning."""
+    saved = load_runtime_state()
+    deadline = saved["cooldown_until"]
+    if deadline <= 0:
+        return True
+
+    remaining = max(0.0, deadline - time.time())
+    if remaining > 0:
+        await client.send_message(
+            owner,
+            f"⏳ Telegram cooldown is still active for about {int(remaining):,}s. "
+            "The scanner will not send username checks before it expires."
+        )
+        print(f"[COOLDOWN_WAIT] {int(remaining)}s remaining", flush=True)
+
+    while time.time() < deadline:
+        if stop_event.is_set():
+            print("[COOLDOWN_PAUSED] Cooldown deadline preserved; send .start to resume waiting.", flush=True)
+            return False
+        remaining = deadline - time.time()
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=min(remaining, 60.0))
+        except asyncio.TimeoutError:
+            pass
+
+    # Clear only after the absolute deadline has passed.
+    save_runtime_state(0.0, interval)
+    print("[COOLDOWN_COMPLETE] Telegram cooldown elapsed; retrying the pending username.", flush=True)
+    await client.send_message(owner, "🟢 Telegram cooldown has expired. Resuming from the pending username.")
+    return True
 
 
 async def ensure_private_channel(client: TelegramClient):
@@ -109,6 +178,9 @@ async def main() -> None:
         rate = 1.0
     if not 0.1 <= rate <= 2:
         raise SystemExit("CHECKS_PER_SECOND must be between 0.1 and 2.")
+
+    runtime_state = load_runtime_state()
+    interval = max(1.0 / rate, runtime_state["interval"])
 
     client = TelegramClient(str(SESSION_FILE), api_id, api_hash)
     await client.start()
@@ -155,13 +227,12 @@ async def main() -> None:
                     return
                 start_event.clear()
                 stop_event.set()
-                await event.reply("🟠 Stop requested. The current Telegram check will finish, then scanning will pause.")
+                await event.reply("🟠 Stop requested. Scanning will pause safely; any Telegram cooldown deadline will be preserved.")
 
         client.add_event_handler(command_handler, events.NewMessage(incoming=True))
 
         async def scan_worker():
-            nonlocal queue
-            interval = 1.0 / rate
+            nonlocal queue, interval
             while True:
                 await start_event.wait()
                 start_event.clear()
@@ -172,6 +243,9 @@ async def main() -> None:
                 await client.send_message(owner, "🟢 Scan is now running.")
                 try:
                     while queue and not stop_event.is_set():
+                        if not await wait_for_saved_cooldown(client, owner, stop_event, interval):
+                            break
+
                         username = queue[0]
                         if not USERNAME_RE.fullmatch(username):
                             append_result(username, "invalid_format")
@@ -226,13 +300,27 @@ async def main() -> None:
                                     print(f"[COLLECTIBLE] @{username}", flush=True)
                                     break
                                 except FloodWaitError as exc:
-                                    wait_seconds = int(exc.seconds)
+                                    wait_seconds = max(1, int(exc.seconds))
+                                    interval = min(MAX_ADAPTIVE_INTERVAL, max(interval * 2, 1.0 / rate))
+                                    deadline = max(
+                                        load_runtime_state()["cooldown_until"],
+                                        time.time() + wait_seconds,
+                                    )
+                                    save_runtime_state(deadline, interval)
                                     await client.send_message(
                                         owner,
-                                        f"⏳ Telegram requested a {wait_seconds}s cooldown. Scanner will resume after it."
+                                        f"⏳ Telegram requested a {wait_seconds}s cooldown. "
+                                        f"Saved until expiry; pacing has been reduced to one check every {interval:.1f}s. "
+                                        "The same username will be retried afterward."
                                     )
-                                    print(f"[FLOOD_WAIT] {wait_seconds}s", flush=True)
-                                    await asyncio.sleep(wait_seconds + 1)
+                                    print(
+                                        f"[FLOOD_WAIT] {wait_seconds}s; next interval={interval:.1f}s; "
+                                        "cooldown persisted",
+                                        flush=True,
+                                    )
+                                    if not await wait_for_saved_cooldown(client, owner, stop_event, interval):
+                                        break
+                                    continue
                                 except RPCError as exc:
                                     append_result(username, "unknown")
                                     unknown += 1
@@ -258,7 +346,8 @@ async def main() -> None:
                     if stop_event.is_set():
                         await client.send_message(
                             owner,
-                            f"🟠 Scan paused. Checked this run: {checked:,}. Remaining: {len(queue):,}. Send .start to resume."
+                            f"🟠 Scan paused. Checked this run: {checked:,}. Remaining: {len(queue):,}. "
+                            "Send .start to resume; any saved cooldown will still be honored."
                         )
                     elif not queue:
                         await client.send_message(
